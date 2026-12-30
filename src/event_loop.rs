@@ -3,13 +3,19 @@ use std::{
     io::Read,
     mem,
     os::fd::{AsRawFd, FromRawFd},
-    sync::{Arc, Mutex, RwLock, atomic},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{self, AtomicBool},
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
-use mio::{Interest, Poll, Token, Waker, event, net::TcpListener};
-use pyo3::prelude::*;
+use mio::{
+    Interest, Poll, Token, Waker, event,
+    net::{TcpListener, TcpStream},
+};
+use pyo3::{prelude::*, types::PyBytes};
 
 use crate::{
     handles::{BoxedHandle, CBHandle, CBLTHandle, Handle, TimerHandle, cb_handle_match_args},
@@ -17,9 +23,14 @@ use crate::{
     log::{LogExc, log_exc_to_py_ctx},
     py::{copy_context, weakset},
     server::Server,
-    sock::{PseudoSocket, PySockHandleData, PySockOp, PySockOpHandle},
+    sock::{PseudoSocket, PySockHandleData, PySockOp, PySockOpHandle, SocketWrapper},
     tcp::{TCPReadHandle, TCPServer, TCPServerRef, TCPTransport, TCPWriteHandle},
     time::Timer,
+    tls::{
+        AppProtocol, TLSTCPListenerHandle, TLSTCPReadHandle, TLSTCPServer, TLSTCPTimeoutHandle, TLSTCPTransport,
+        TLSTCPUpgradeHandle, TLSTCPWriteHandle, TimeoutKind,
+    },
+    tls_config::{TLSConfig, TLSConfigKind},
     udp::{UDPReadHandle, UDPTransport, UDPWriteHandle},
     utils::WriteChunk,
 };
@@ -29,6 +40,8 @@ enum IOHandle {
     PySock(Arc<Mutex<PySockHandleData>>),
     TCPListener(TCPListenerHandleData),
     TCPStream(Py<TCPTransport>),
+    TLSTCPStream(Py<TLSTCPTransport>),
+    TLSTCPListener(TLSTCPListenerHandleData),
     UDPSocket(Py<UDPTransport>),
 }
 
@@ -52,6 +65,12 @@ pub(crate) struct PyHandleData {
 struct TCPListenerHandleData {
     source: Source,
     server: TCPServerRef,
+}
+
+struct TLSTCPListenerHandleData {
+    fd: usize,
+    server: Py<TLSTCPServer>,
+    queued: Arc<AtomicBool>,
 }
 
 pub struct EventLoopRunState {
@@ -92,6 +111,8 @@ pub struct EventLoop {
     task_factory: RwLock<Py<PyAny>>,
     tcp_lstreams: papaya::HashMap<usize, papaya::HashSet<usize>>,
     tcp_transports: papaya::HashMap<usize, Py<TCPTransport>>,
+    tls_transports: papaya::HashMap<usize, Py<TLSTCPTransport>>,
+    tls_upgraded: papaya::HashMap<usize, papaya::HashMap<usize, Py<TLSTCPTransport>>>,
     udp_transports: papaya::HashMap<usize, Py<UDPTransport>>,
     thread_id: atomic::AtomicI64,
     watcher_child: RwLock<Py<PyAny>>,
@@ -182,8 +203,14 @@ impl EventLoop {
                             IOHandle::Py(handle) => Self::handle_io_py(event, handle, &mut cb_handles),
                             IOHandle::PySock(handle) => Self::handle_io_pysock(event, handle, &mut cb_handles),
                             IOHandle::TCPListener(handle) => self.handle_io_tcpl(py, handle, &mut cb_handles),
+                            IOHandle::TLSTCPListener(handle) => {
+                                self.handle_io_tlsl(py, event, &reg.sched, reg, handle, &mut cb_handles);
+                            }
                             IOHandle::TCPStream(transport) => {
                                 Self::handle_io_tcps(py, event, &reg.sched, transport, &mut cb_handles);
+                            }
+                            IOHandle::TLSTCPStream(transport) => {
+                                Self::handle_io_tlss(py, event, &reg.sched, transport, &mut cb_handles);
                             }
                             IOHandle::UDPSocket(transport) => {
                                 Self::handle_io_udp(py, event, &reg.sched, transport, &mut cb_handles);
@@ -304,6 +331,39 @@ impl EventLoop {
     }
 
     #[inline]
+    fn handle_io_tlsl(
+        &self,
+        py: Python,
+        event: &event::Event,
+        sched: &ScheduledIO,
+        reg: &IORegistration,
+        handle: &TLSTCPListenerHandleData,
+        handles_ready: &mut VecDeque<BoxedHandle>,
+    ) {
+        let Some(reg) = self
+            .handles_fd
+            .pin()
+            .get(&handle.fd)
+            .filter(|current| std::ptr::eq(Arc::as_ptr(current), reg))
+            .map(Arc::clone)
+        else {
+            return;
+        };
+        if event.is_readable() || event.is_read_closed() || event.is_error() {
+            if sched.armed_r() && !handle.queued.swap(true, atomic::Ordering::AcqRel) {
+                handles_ready.push_back(Box::new(TLSTCPListenerHandle {
+                    server: handle.server.clone_ref(py),
+                    fd: handle.fd,
+                    registration: Arc::downgrade(&reg),
+                    queued: handle.queued.clone(),
+                }));
+            } else {
+                sched.set_ready_r();
+            }
+        }
+    }
+
+    #[inline]
     fn handle_io_tcps(
         py: Python,
         event: &event::Event,
@@ -323,6 +383,34 @@ impl EventLoop {
         if event.is_writable() {
             if sched.armed_w() {
                 handles_ready.push_back(Box::new(TCPWriteHandle {
+                    transport: transport.clone_ref(py),
+                }));
+            } else {
+                sched.set_ready_w();
+            }
+        }
+    }
+
+    #[inline]
+    fn handle_io_tlss(
+        py: Python,
+        event: &event::Event,
+        sched: &ScheduledIO,
+        transport: &Py<TLSTCPTransport>,
+        handles_ready: &mut VecDeque<BoxedHandle>,
+    ) {
+        if event.is_readable() || event.is_read_closed() || event.is_error() {
+            if sched.armed_r() && transport.borrow(py).claim_read_handle() {
+                handles_ready.push_back(Box::new(TLSTCPReadHandle {
+                    transport: transport.clone_ref(py),
+                }));
+            } else {
+                sched.set_ready_r();
+            }
+        }
+        if event.is_writable() || event.is_write_closed() || event.is_error() {
+            if sched.armed_w() {
+                handles_ready.push_back(Box::new(TLSTCPWriteHandle {
                     transport: transport.clone_ref(py),
                 }));
             } else {
@@ -433,6 +521,48 @@ impl EventLoop {
         true
     }
 
+    fn tls_fd_prepare(&self, fd: usize) -> PyResult<()> {
+        if self.tls_transports.pin().contains_key(&fd) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "File descriptor is used by a TLS transport",
+            ));
+        }
+        let existing = self.handles_fd.pin().get(&fd).map(Arc::clone);
+        let Some(reg) = existing else {
+            return Ok(());
+        };
+        match &reg.handle {
+            IOHandle::PySock(data) => {
+                let guard = data.lock().unwrap();
+                if guard.reader.is_some() || guard.writer.is_some() {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                        "File descriptor has a pending socket operation",
+                    ));
+                }
+                drop(guard);
+                self.io_unregister(fd);
+            }
+            _ => {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "File descriptor is used by another handle",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn tls_fd_prepare_owned(&self, fd: usize, transport: &Py<TLSTCPTransport>) -> PyResult<()> {
+        if self
+            .tls_transports
+            .pin()
+            .get(&fd)
+            .is_some_and(|current| current.as_ptr() == transport.as_ptr())
+        {
+            return Ok(());
+        }
+        self.tls_fd_prepare(fd)
+    }
+
     #[inline(always)]
     fn sock_ref_valid(py: Python, sock_ref: Option<&Py<PyAny>>, sock: &Bound<PyAny>) -> bool {
         match sock_ref {
@@ -520,6 +650,59 @@ impl EventLoop {
         self.io_unregister(fd)
     }
 
+    #[allow(clippy::cast_possible_wrap)]
+    pub(crate) fn tls_listener_reserve(
+        &self,
+        server: &Py<TLSTCPServer>,
+        py: Python,
+        fd: usize,
+        queued: Arc<AtomicBool>,
+    ) -> PyResult<Arc<IORegistration>> {
+        self.tls_fd_prepare(fd)?;
+        let reg = Arc::new(IORegistration {
+            sched: ScheduledIO::new(fd as i32, true, false),
+            handle: IOHandle::TLSTCPListener(TLSTCPListenerHandleData {
+                fd,
+                server: server.clone_ref(py),
+                queued,
+            }),
+        });
+        let old = self.handles_fd.pin().insert(fd, reg.clone()).cloned();
+        if let Some(old) = old {
+            self.io_pending_release.lock().unwrap().push(old);
+            self.io_needs_release.store(true, atomic::Ordering::Release);
+        }
+        Ok(reg)
+    }
+
+    pub(crate) fn tls_listener_arm(&self, reg: &Arc<IORegistration>) -> PyResult<()> {
+        let token = Token(Arc::as_ptr(reg).expose_provenance());
+        let mut source = Source::FD(reg.sched.fd);
+        let guard = self.io.lock().unwrap();
+        guard.registry().register(&mut source, token, Interest::READABLE)?;
+        Ok(())
+    }
+
+    pub(crate) fn tls_listener_rem(&self, fd: usize, reg: &Arc<IORegistration>) -> bool {
+        let current =
+            self.handles_fd.pin().get(&fd).is_some_and(|current| {
+                Arc::ptr_eq(current, reg) && matches!(current.handle, IOHandle::TLSTCPListener(_))
+            });
+        if current {
+            self.io_unregister(fd);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn tls_listener_current(&self, fd: usize, reg: &Arc<IORegistration>) -> bool {
+        self.handles_fd
+            .pin()
+            .get(&fd)
+            .is_some_and(|current| Arc::ptr_eq(current, reg) && matches!(current.handle, IOHandle::TLSTCPListener(_)))
+    }
+
     #[inline(always)]
     pub(crate) fn tcp_stream_close(&self, py: Python, fd: usize) {
         self.io_unregister(fd);
@@ -533,6 +716,117 @@ impl EventLoop {
     #[inline(always)]
     pub(crate) fn get_tcp_transport(&self, fd: usize, py: Python) -> Option<Py<TCPTransport>> {
         self.tcp_transports.pin().get(&fd).map(|v| v.clone_ref(py))
+    }
+
+    pub(crate) fn tls_stream_close(&self, _py: Python, fd: usize, reg: &Arc<IORegistration>) {
+        let current = self
+            .handles_fd
+            .pin()
+            .get(&fd)
+            .is_some_and(|current| Arc::ptr_eq(current, reg));
+        if current {
+            self.io_unregister(fd);
+        }
+        let remove = self
+            .tls_transports
+            .pin()
+            .get(&fd)
+            .is_some_and(|transport| match &reg.handle {
+                IOHandle::TLSTCPStream(expected) => expected.as_ptr() == transport.as_ptr(),
+                _ => false,
+            });
+        if remove {
+            self.tls_transports.pin().remove(&fd);
+        }
+    }
+
+    pub(crate) fn get_tls_transport(&self, fd: usize, py: Python) -> Option<Py<TLSTCPTransport>> {
+        self.tls_transports.pin().get(&fd).map(|v| v.clone_ref(py))
+    }
+
+    pub(crate) fn tls_upgraded_track(&self, py: Python, lfd: usize, fd: usize, transport: &Py<TLSTCPTransport>) {
+        if self.tls_upgraded.pin().get(&lfd).is_none() {
+            self.tls_upgraded.pin().insert(lfd, papaya::HashMap::new());
+        }
+        if let Some(clients) = self.tls_upgraded.pin().get(&lfd) {
+            clients.pin().insert(fd, transport.clone_ref(py));
+        }
+    }
+
+    pub(crate) fn tls_upgraded_untrack(&self, py: Python, fd: usize, transport: &Py<TLSTCPTransport>) {
+        let Some(lfd) = transport.borrow(py).plain_lfd() else {
+            return;
+        };
+        let remove = {
+            let upgraded = self.tls_upgraded.pin();
+            let Some(clients) = upgraded.get(&lfd) else {
+                return;
+            };
+            clients
+                .pin()
+                .get(&fd)
+                .is_some_and(|current| current.as_ptr() == transport.as_ptr())
+        };
+        if remove && let Some(clients) = self.tls_upgraded.pin().get(&lfd) {
+            clients.pin().remove(&fd);
+        }
+    }
+
+    pub(crate) fn tls_upgraded_close(&self, py: Python, lfd: usize) {
+        self.tls_upgraded_apply(py, lfd, true);
+    }
+
+    pub(crate) fn tls_upgraded_abort(&self, py: Python, lfd: usize) {
+        self.tls_upgraded_apply(py, lfd, false);
+    }
+
+    fn tls_upgraded_apply(&self, py: Python, lfd: usize, close: bool) {
+        let Some(listener) = self
+            .handles_fd
+            .pin()
+            .get(&lfd)
+            .map(Arc::clone)
+            .filter(|reg| matches!(reg.handle, IOHandle::TCPListener(_)))
+        else {
+            return;
+        };
+        let transports = {
+            let upgraded = self.tls_upgraded.pin();
+            let Some(clients) = upgraded.get(&lfd) else {
+                return;
+            };
+            clients
+                .pin()
+                .values()
+                .filter(|transport| transport.borrow(py).plain_listener_matches(&listener))
+                .map(|transport| transport.clone_ref(py))
+                .collect::<Vec<_>>()
+        };
+        for transport in transports {
+            if close {
+                if let Err(err) = TLSTCPTransport::close(transport.clone_ref(py), py) {
+                    let ctx = LogExc::cb_handle(
+                        err,
+                        "TLS upgraded client close failed".into(),
+                        transport.clone_ref(py).into_any(),
+                    );
+                    _ = self.log_exception(py, ctx);
+                }
+            } else {
+                TLSTCPTransport::finish(&transport, py, None);
+            }
+        }
+    }
+
+    pub(crate) fn tls_stream_close_unregistered(&self, fd: usize, transport: &Py<TLSTCPTransport>) {
+        let remove = self
+            .tls_transports
+            .pin()
+            .get(&fd)
+            .is_some_and(|current| current.as_ptr() == transport.as_ptr());
+        if remove {
+            self.tls_transports.pin().remove(&fd);
+        }
     }
 
     pub(crate) fn with_tcp_listener_streams<T>(&self, fd: usize, func: T)
@@ -745,6 +1039,122 @@ impl EventLoop {
     }
 }
 
+impl EventLoop {
+    fn tls_stream_schedule(
+        &self,
+        pytransport: &Py<TLSTCPTransport>,
+        py: Python,
+        reg: &Arc<IORegistration>,
+        handshake_timeout: Duration,
+        initial_read: bool,
+    ) -> PyResult<()> {
+        let fd = pytransport.borrow(py).fd;
+        let flag = Arc::new(atomic::AtomicBool::new(false));
+        pytransport.borrow(py).set_handshake_timer(flag.clone());
+        let timeout_handle = TLSTCPTimeoutHandle {
+            kind: TimeoutKind::Handshake,
+            fd,
+            registration: Arc::downgrade(reg),
+            flag,
+            timeout: handshake_timeout,
+        };
+        if let Err(err) = self.schedule_handle(timeout_handle, Some(handshake_timeout)) {
+            let pyerr = PyErr::from(err);
+            TLSTCPTransport::finish(pytransport, py, Some(pyerr.clone_ref(py)));
+            return Err(pyerr);
+        }
+        if let Err(err) = self.schedule_handle(
+            TLSTCPWriteHandle {
+                transport: pytransport.clone_ref(py),
+            },
+            None,
+        ) {
+            let pyerr = PyErr::from(err);
+            TLSTCPTransport::finish(pytransport, py, Some(pyerr.clone_ref(py)));
+            return Err(pyerr);
+        }
+        if initial_read
+            && let Err(err) = self.schedule_handle(
+                TLSTCPReadHandle {
+                    transport: pytransport.clone_ref(py),
+                },
+                None,
+            )
+        {
+            let pyerr = PyErr::from(err);
+            TLSTCPTransport::finish(pytransport, py, Some(pyerr.clone_ref(py)));
+            return Err(pyerr);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::cast_possible_wrap)]
+    pub(crate) fn tls_stream_register(
+        &self,
+        pytransport: &Py<TLSTCPTransport>,
+        py: Python,
+        handshake_timeout: Duration,
+        initial_read: bool,
+        server: Option<Py<TLSTCPServer>>,
+    ) -> PyResult<()> {
+        let fd = pytransport.borrow(py).fd;
+        if let Err(err) = self.tls_fd_prepare(fd) {
+            let pyerr = err;
+            TLSTCPTransport::finish(pytransport, py, Some(pyerr.clone_ref(py)));
+            return Err(pyerr);
+        }
+        let reg = Arc::new(IORegistration {
+            sched: ScheduledIO::new(fd as i32, true, false),
+            handle: IOHandle::TLSTCPStream(pytransport.clone_ref(py)),
+        });
+        pytransport.borrow(py).io_attach(&reg);
+        self.tls_transports.pin().insert(fd, pytransport.clone_ref(py));
+        let mut source = Source::FD(fd as i32);
+        if let Err(err) = self.io_register(&reg, &mut source, Interest::READABLE | Interest::WRITABLE) {
+            let pyerr = PyErr::from(err);
+            TLSTCPTransport::finish(pytransport, py, Some(pyerr.clone_ref(py)));
+            return Err(pyerr);
+        }
+        if let Some(server) = server {
+            server.borrow(py).track(py, fd, pytransport);
+        }
+        self.tls_stream_schedule(pytransport, py, &reg, handshake_timeout, initial_read)
+    }
+    #[allow(clippy::cast_possible_wrap)]
+    pub(crate) fn tls_stream_activate(
+        &self,
+        pytransport: &Py<TLSTCPTransport>,
+        py: Python,
+        handshake_timeout: Duration,
+    ) -> PyResult<()> {
+        if !pytransport.borrow(py).is_handshaking() {
+            return Ok(());
+        }
+        let fd = pytransport.borrow(py).fd;
+        if let Some(current) = self.handles_fd.pin().get(&fd) {
+            let owned = match &current.handle {
+                IOHandle::TLSTCPStream(transport) => transport.as_ptr() == pytransport.as_ptr(),
+                _ => false,
+            };
+            if owned {
+                return Ok(());
+            }
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "File descriptor is used by another handle during TLS activation",
+            ));
+        }
+        self.tls_fd_prepare_owned(fd, pytransport)?;
+        let reg = Arc::new(IORegistration {
+            sched: ScheduledIO::new(fd as i32, true, false),
+            handle: IOHandle::TLSTCPStream(pytransport.clone_ref(py)),
+        });
+        pytransport.borrow(py).io_attach(&reg);
+        let mut source = Source::FD(fd as i32);
+        self.io_register(&reg, &mut source, Interest::READABLE | Interest::WRITABLE)?;
+        self.tls_stream_schedule(pytransport, py, &reg, handshake_timeout, true)
+    }
+}
+
 #[pymethods]
 impl EventLoop {
     #[new]
@@ -780,6 +1190,8 @@ impl EventLoop {
             task_factory: RwLock::new(py.None()),
             tcp_lstreams: papaya::HashMap::with_capacity(32),
             tcp_transports: papaya::HashMap::with_capacity(1024),
+            tls_transports: papaya::HashMap::with_capacity(1024),
+            tls_upgraded: papaya::HashMap::with_capacity(32),
             udp_transports: papaya::HashMap::with_capacity(1024),
             thread_id: atomic::AtomicI64::new(0),
             watcher_child: RwLock::new(py.None()),
@@ -1052,7 +1464,12 @@ impl EventLoop {
         callback: Py<PyAny>,
         args: Py<PyAny>,
         context: Option<Py<PyAny>>,
-    ) -> Py<CBHandle> {
+    ) -> PyResult<Py<CBHandle>> {
+        if self.tls_transports.pin().contains_key(&fd) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "File descriptor is used by a TLS transport",
+            ));
+        }
         let handle = Py::new(
             py,
             CBHandle::new(callback, args, context.unwrap_or_else(|| copy_context(py))),
@@ -1081,6 +1498,11 @@ impl EventLoop {
                     drop(guard);
                     self.io_unregister(fd);
                 }
+                IOHandle::TLSTCPStream(_) | IOHandle::TLSTCPListener(_) => {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                        "File descriptor is used by a TLS transport",
+                    ));
+                }
                 _ => unreachable!(),
             }
         }
@@ -1100,10 +1522,13 @@ impl EventLoop {
             _ = self.io_register(&reg, &mut source, Interest::READABLE);
         }
 
-        handle
+        Ok(handle)
     }
 
     fn remove_reader(&self, _py: Python, fd: usize) -> bool {
+        if self.tls_transports.pin().contains_key(&fd) {
+            return false;
+        }
         let existed;
         let unregister;
         {
@@ -1112,6 +1537,9 @@ impl EventLoop {
                 return false;
             };
             let IOHandle::Py(data) = &reg.handle else {
+                if matches!(&reg.handle, IOHandle::TLSTCPStream(_) | IOHandle::TLSTCPListener(_)) {
+                    return false;
+                }
                 unreachable!()
             };
             let mut guard = data.lock().unwrap();
@@ -1141,7 +1569,12 @@ impl EventLoop {
         callback: Py<PyAny>,
         args: Py<PyAny>,
         context: Option<Py<PyAny>>,
-    ) -> Py<CBHandle> {
+    ) -> PyResult<Py<CBHandle>> {
+        if self.tls_transports.pin().contains_key(&fd) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "File descriptor is used by a TLS transport",
+            ));
+        }
         let handle = Py::new(
             py,
             CBHandle::new(callback, args, context.unwrap_or_else(|| copy_context(py))),
@@ -1170,6 +1603,11 @@ impl EventLoop {
                     drop(guard);
                     self.io_unregister(fd);
                 }
+                IOHandle::TLSTCPStream(_) | IOHandle::TLSTCPListener(_) => {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                        "File descriptor is used by a TLS transport",
+                    ));
+                }
                 _ => unreachable!(),
             }
         }
@@ -1189,10 +1627,13 @@ impl EventLoop {
             _ = self.io_register(&reg, &mut source, Interest::WRITABLE);
         }
 
-        handle
+        Ok(handle)
     }
 
     fn remove_writer(&self, _py: Python, fd: usize) -> bool {
+        if self.tls_transports.pin().contains_key(&fd) {
+            return false;
+        }
         let existed;
         let unregister;
         {
@@ -1201,6 +1642,9 @@ impl EventLoop {
                 return false;
             };
             let IOHandle::Py(data) = &reg.handle else {
+                if matches!(&reg.handle, IOHandle::TLSTCPStream(_) | IOHandle::TLSTCPListener(_)) {
+                    return false;
+                }
                 unreachable!()
             };
             let mut guard = data.lock().unwrap();
@@ -1299,6 +1743,328 @@ impl EventLoop {
         Ok((pytransport, proto))
     }
 
+    #[pyo3(signature = (sock, protocol, config, sslcontext, server_hostname, waiter, handshake_timeout, shutdown_timeout))]
+    fn _tls_conn(
+        pyself: Py<Self>,
+        py: Python,
+        sock: &Bound<PyAny>,
+        protocol: Py<PyAny>,
+        config: Py<TLSConfig>,
+        sslcontext: Py<PyAny>,
+        server_hostname: Option<String>,
+        waiter: Py<PyAny>,
+        handshake_timeout: f64,
+        shutdown_timeout: f64,
+    ) -> PyResult<Py<TLSTCPTransport>> {
+        if !handshake_timeout.is_finite() || handshake_timeout <= 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "ssl_handshake_timeout must be a positive finite number",
+            ));
+        }
+        if !shutdown_timeout.is_finite() || shutdown_timeout <= 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "ssl_shutdown_timeout must be a positive finite number",
+            ));
+        }
+        let handshake_duration = Duration::try_from_secs_f64(handshake_timeout)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid TLS handshake timeout"))?;
+        let shutdown_duration = Duration::try_from_secs_f64(shutdown_timeout)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid TLS shutdown timeout"))?;
+        let app = AppProtocol::resolve(py, protocol.clone_ref(py))?;
+        let rself = pyself.get();
+        let fd = sock.call_method0("fileno")?.extract::<i32>()?;
+        let family = sock.getattr("family")?.extract::<i32>()?;
+        if fd < 0 {
+            return Err(pyo3::exceptions::PyOSError::new_err((
+                libc::EBADF,
+                "Bad file descriptor",
+            )));
+        }
+        let conn = config.get().make_client_connection(server_hostname)?;
+        rself.tls_fd_prepare(fd as usize)?;
+
+        _ = sock.call_method0("detach")?;
+        let socket = unsafe { socket2::Socket::from_raw_fd(fd) };
+        socket.set_nonblocking(true)?;
+        let std_stream: std::net::TcpStream = socket.into();
+        let stream = TcpStream::from_std(std_stream);
+        if family == libc::AF_INET || family == libc::AF_INET6 {
+            _ = stream.set_nodelay(true);
+        }
+        let transport = TLSTCPTransport::new(
+            py,
+            &pyself,
+            stream,
+            family,
+            app,
+            conn,
+            sslcontext,
+            Some(waiter),
+            None,
+            shutdown_duration,
+        );
+        let pytransport = Py::new(py, transport)?;
+        rself.tls_stream_register(&pytransport, py, handshake_duration, false, None)?;
+        Ok(pytransport)
+    }
+
+    fn _tls_upgrade(
+        pyself: Py<Self>,
+        py: Python,
+        transport: Py<PyAny>,
+        protocol: Py<PyAny>,
+        config: Py<TLSConfig>,
+        sslcontext: Py<PyAny>,
+        server_hostname: Option<String>,
+        waiter: Py<PyAny>,
+        handshake_timeout: f64,
+        shutdown_timeout: f64,
+        initial_input: Option<Py<PyAny>>,
+    ) -> PyResult<Py<TLSTCPTransport>> {
+        if !handshake_timeout.is_finite() || handshake_timeout <= 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "ssl_handshake_timeout must be a positive finite number",
+            ));
+        }
+        if !shutdown_timeout.is_finite() || shutdown_timeout <= 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "ssl_shutdown_timeout must be a positive finite number",
+            ));
+        }
+        let handshake_duration = Duration::try_from_secs_f64(handshake_timeout)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid TLS handshake timeout"))?;
+        let shutdown_duration = Duration::try_from_secs_f64(shutdown_timeout)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid TLS shutdown timeout"))?;
+        let old = transport
+            .extract::<Py<TCPTransport>>(py)
+            .map_err(|_| pyo3::exceptions::PyTypeError::new_err("start_tls requires a plain TCP transport"))?;
+        let rself = pyself.get();
+        let fd = old.borrow(py).fd;
+        if rself.tls_transports.pin().contains_key(&fd) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "File descriptor is already used by a TLS transport",
+            ));
+        }
+        if !old.borrow(py).upgrade_allowed() || !old.borrow(py).has_protocol(&protocol) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "TCP transport is not available for TLS upgrade",
+            ));
+        }
+        let old_reg = old.borrow(py).io_reg();
+        let current_reg = rself.handles_fd.pin().get(&fd).map(Arc::clone);
+        let registration_matches = match (&old_reg, &current_reg) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        };
+        if !registration_matches
+            || rself
+                .tcp_transports
+                .pin()
+                .get(&fd)
+                .is_none_or(|current| current.as_ptr() != old.as_ptr())
+        {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "TCP transport registration is stale",
+            ));
+        }
+        let app = AppProtocol::resolve(py, protocol.clone_ref(py))?;
+        let family = old.borrow(py).socket_family(py)?;
+        let conn = config.get().make_connection(server_hostname)?;
+        let placeholder = {
+            let socket = socket2::Socket::new(socket2::Domain::from(family), socket2::Type::STREAM, None)?;
+            socket.set_nonblocking(true)?;
+            let std_stream: std::net::TcpStream = socket.into();
+            TcpStream::from_std(std_stream)
+        };
+        let mut preread = VecDeque::new();
+        if let Some(input) = initial_input {
+            let bytes = input
+                .bind(py)
+                .cast_exact::<PyBytes>()
+                .map_err(|_| pyo3::exceptions::PyTypeError::new_err("StreamReader buffer must be bytes"))?;
+            if !bytes.as_bytes().is_empty() {
+                preread.push_back(WriteChunk::py(bytes, 0));
+            }
+        }
+        let sock = SocketWrapper::from_fd(py, fd, family, socket2::Type::STREAM, 0);
+        let plain_lfd = old.borrow(py).lfd;
+        let plain_listener = plain_lfd.and_then(|lfd| {
+            rself
+                .handles_fd
+                .pin()
+                .get(&lfd)
+                .map(Arc::clone)
+                .filter(|reg| matches!(&reg.handle, IOHandle::TCPListener(_)))
+                .map(|reg| Arc::downgrade(&reg))
+        });
+        let pytransport = Py::new(
+            py,
+            TLSTCPTransport::new_upgraded(
+                py,
+                &pyself,
+                fd,
+                sock,
+                app,
+                conn,
+                sslcontext,
+                Some(waiter),
+                shutdown_duration,
+                64 * 1024,
+                16 * 1024,
+                false,
+                plain_lfd,
+                plain_listener.clone(),
+                preread,
+            ),
+        )?;
+        rself.tls_transports.pin().insert(fd, pytransport.clone_ref(py));
+        let retired = match old.borrow(py).retire_for_tls(py, placeholder) {
+            Ok(retired) => retired,
+            Err(err) => {
+                rself.tls_stream_close_unregistered(fd, &pytransport);
+                return Err(err);
+            }
+        };
+        pytransport.borrow(py).init_upgraded(
+            retired.stream,
+            retired.write_buf,
+            retired.write_buf_dsize,
+            retired.water_hi,
+            retired.water_lo,
+            retired.proto_paused,
+        );
+        if rself
+            .tcp_transports
+            .pin()
+            .get(&fd)
+            .is_some_and(|current| current.as_ptr() == old.as_ptr())
+        {
+            rself.tcp_transports.pin().remove(&fd);
+        }
+        let unregister_old = match (&old_reg, rself.handles_fd.pin().get(&fd)) {
+            (Some(expected), Some(current)) => Arc::ptr_eq(expected, current),
+            _ => false,
+        };
+        if unregister_old {
+            rself.io_unregister(fd);
+        }
+        if let Some(lfd) = retired.lfd {
+            if let Some(streams) = rself.tcp_lstreams.pin().get(&lfd) {
+                streams.pin().remove(&fd);
+            }
+            if plain_listener.is_some() {
+                rself.tls_upgraded_track(py, lfd, fd, &pytransport);
+            }
+        }
+        if let Err(err) = old.borrow(py).set_successor(pytransport.clone_ref(py).into_any()) {
+            TLSTCPTransport::finish(&pytransport, py, Some(err));
+            return Ok(pytransport);
+        }
+        let handle = TLSTCPUpgradeHandle {
+            transport: pytransport.clone_ref(py),
+            handshake_timeout: handshake_duration,
+        };
+        if let Err(err) = rself.schedule_handle(handle, None) {
+            let pyerr = PyErr::from(err);
+            TLSTCPTransport::finish(&pytransport, py, Some(pyerr));
+        }
+        Ok(pytransport)
+    }
+
+    fn _tls_server(
+        pyself: Py<Self>,
+        py: Python,
+        socks: Vec<Py<PyAny>>,
+        protocol_factory: Py<PyAny>,
+        backlog: i32,
+        config: Py<TLSConfig>,
+        sslcontext: Py<PyAny>,
+        handshake_timeout: f64,
+        shutdown_timeout: f64,
+    ) -> PyResult<Py<TLSTCPServer>> {
+        if !handshake_timeout.is_finite() || handshake_timeout <= 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "ssl_handshake_timeout must be a positive finite number",
+            ));
+        }
+        if !shutdown_timeout.is_finite() || shutdown_timeout <= 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "ssl_shutdown_timeout must be a positive finite number",
+            ));
+        }
+        let handshake_duration = Duration::try_from_secs_f64(handshake_timeout)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid TLS handshake timeout"))?;
+        let shutdown_duration = Duration::try_from_secs_f64(shutdown_timeout)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid TLS shutdown timeout"))?;
+        let config = match &config.get().kind {
+            TLSConfigKind::Server(config) => config.clone(),
+            TLSConfigKind::Client { .. } => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "a server TLS configuration is required",
+                ));
+            }
+        };
+        let rself = pyself.get();
+        let mut rsocks = Vec::with_capacity(socks.len());
+        for sock in &socks {
+            let fd = sock.bind(py).call_method0("fileno")?.extract::<i32>()?;
+            let family = sock.bind(py).getattr("family")?.extract::<i32>()?;
+            if family != libc::AF_INET && family != libc::AF_INET6 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "TLS listeners require an INET stream socket",
+                ));
+            }
+            rself.tls_fd_prepare(fd as usize)?;
+            rsocks.push((
+                fd,
+                family,
+                sock.bind(py).getattr("type")?.extract::<i32>()?,
+                sock.bind(py).getattr("proto")?.extract::<i32>()?,
+            ));
+        }
+        let mut detached = Vec::with_capacity(socks.len());
+        let detach_result = (|| -> PyResult<()> {
+            for sock in &socks {
+                let fd = sock.bind(py).call_method0("detach")?.extract::<i32>()?;
+                detached.push(fd);
+            }
+            Ok(())
+        })();
+        if let Err(err) = detach_result {
+            for fd in detached {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            return Err(err);
+        }
+        let server = TLSTCPServer::from_fds(
+            py,
+            &pyself,
+            rsocks,
+            protocol_factory,
+            backlog,
+            config,
+            sslcontext,
+            handshake_duration,
+            shutdown_duration,
+        )?;
+        let server = Py::new(py, server)?;
+        for (fd, queued) in server.borrow(py).listener_reservations() {
+            let registration = match rself.tls_listener_reserve(&server, py, fd, queued) {
+                Ok(registration) => registration,
+                Err(err) => {
+                    TLSTCPServer::close_server(server.clone_ref(py), py);
+                    return Err(err);
+                }
+            };
+            server
+                .borrow(py)
+                .set_listener_registration(fd, Arc::downgrade(&registration));
+        }
+        Ok(server)
+    }
+
     fn _tcp_server(
         pyself: Py<Self>,
         py: Python,
@@ -1321,7 +2087,7 @@ impl EventLoop {
     }
 
     fn _tcp_stream_bound(&self, fd: usize) -> bool {
-        self.tcp_transports.pin().contains_key(&fd)
+        self.tcp_transports.pin().contains_key(&fd) || self.tls_transports.pin().contains_key(&fd)
     }
 
     fn _udp_conn(

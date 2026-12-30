@@ -9,6 +9,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
     io::Read,
+    mem,
     sync::{Arc, OnceLock, Weak, atomic},
 };
 
@@ -24,6 +25,16 @@ use crate::{
 // PyO3 removed private CPython's APIs
 unsafe extern "C" {
     fn _PyBytes_Resize(bytes: *mut *mut pyo3::ffi::PyObject, newsize: pyo3::ffi::Py_ssize_t) -> std::os::raw::c_int;
+}
+
+pub(crate) struct TCPRetired {
+    pub stream: TcpStream,
+    pub write_buf: VecDeque<WriteChunk>,
+    pub write_buf_dsize: usize,
+    pub water_hi: usize,
+    pub water_lo: usize,
+    pub proto_paused: bool,
+    pub lfd: Option<usize>,
 }
 
 pub(crate) struct TCPServer {
@@ -79,6 +90,7 @@ impl TCPServer {
         for transport in transports {
             transport.borrow(py).close(py);
         }
+        event_loop.tls_upgraded_close(py, self.fd as usize);
     }
 
     pub(crate) fn streams_abort(&self, py: Python, event_loop: &EventLoop) {
@@ -93,6 +105,7 @@ impl TCPServer {
         for transport in transports {
             transport.borrow(py).abort(py);
         }
+        event_loop.tls_upgraded_abort(py, self.fd as usize);
     }
 }
 
@@ -148,6 +161,7 @@ pub(crate) struct TCPTransport {
     pub fd: usize,
     pub lfd: Option<usize>,
     io: OnceLock<Weak<IORegistration>>,
+    successor: RefCell<Option<Py<PyAny>>>,
     state: RefCell<TCPTransportState>,
     pyloop: Py<EventLoop>,
     // atomics
@@ -211,6 +225,7 @@ impl TCPTransport {
             state: RefCell::new(state),
             pyloop,
             io: OnceLock::new(),
+            successor: RefCell::new(None),
             closing: false.into(),
             paused: false.into(),
             water_hi: wh.into(),
@@ -252,8 +267,91 @@ impl TCPTransport {
     }
 
     #[inline]
-    fn io_reg(&self) -> Option<Arc<IORegistration>> {
+    pub(crate) fn io_reg(&self) -> Option<Arc<IORegistration>> {
         self.io.get().and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn has_protocol(&self, protocol: &Py<PyAny>) -> bool {
+        self.proto.as_ptr() == protocol.as_ptr()
+    }
+
+    pub(crate) fn socket_family(&self, py: Python) -> PyResult<i32> {
+        self.sock.bind(py).getattr("family")?.extract()
+    }
+
+    pub(crate) fn upgrade_allowed(&self) -> bool {
+        !self.closing.load(atomic::Ordering::Acquire)
+            && !self.conn_lost.load(atomic::Ordering::Acquire)
+            && !self.weof.load(atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_successor(&self, successor: Py<PyAny>) -> PyResult<()> {
+        let mut slot = self.successor.borrow_mut();
+        if slot.is_some() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "TCP transport already has an upgrade successor",
+            ));
+        }
+        *slot = Some(successor);
+        Ok(())
+    }
+
+    fn forward_successor(&self, py: Python, method: &str) {
+        let successor = self
+            .successor
+            .borrow()
+            .as_ref()
+            .map(|successor| successor.clone_ref(py));
+        let Some(successor) = successor else {
+            return;
+        };
+        if let Err(err) = successor.call_method0(py, method) {
+            let ctx = LogExc::cb_handle(
+                err,
+                format!("transport.{method}() forwarding failed"),
+                self.proto.clone_ref(py),
+            );
+            _ = self.pyloop.get().log_exception(py, ctx);
+        }
+    }
+
+    pub(crate) fn retire_for_tls(&self, py: Python, placeholder: TcpStream) -> PyResult<TCPRetired> {
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("TCP transport is busy and cannot be upgraded"))?;
+        if self.closing.load(atomic::Ordering::Acquire)
+            || self.conn_lost.load(atomic::Ordering::Acquire)
+            || self.weof.load(atomic::Ordering::Acquire)
+        {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "TCP transport is closing and cannot be upgraded",
+            ));
+        }
+        let stream = mem::replace(&mut state.stream, placeholder);
+        let write_buf = mem::take(&mut state.write_buf);
+        let write_buf_dsize = mem::take(&mut state.write_buf_dsize);
+        let water_hi = self.water_hi.load(atomic::Ordering::Relaxed);
+        let water_lo = self.water_lo.load(atomic::Ordering::Relaxed);
+        let proto_paused = self.proto_paused.swap(false, atomic::Ordering::Relaxed);
+        self.closing.store(true, atomic::Ordering::Release);
+        self.conn_lost.store(true, atomic::Ordering::Release);
+        self.weof.store(true, atomic::Ordering::Release);
+        if let Some(reg) = self.io_reg() {
+            reg.sched.disarm_r();
+            reg.sched.disarm_w();
+        }
+        drop(state);
+        self.sock.borrow(py).detach_inner(py);
+        Ok(TCPRetired {
+            stream,
+            write_buf,
+            write_buf_dsize,
+            water_hi,
+            water_lo,
+            proto_paused,
+            lfd: self.lfd,
+        })
     }
 
     #[inline]
@@ -431,6 +529,11 @@ impl TCPTransport {
         visit.call(&self.protom_buf_get)?;
         visit.call(&self.protom_conn_lost)?;
         visit.call(&self.protom_recv_data)?;
+        if let Ok(successor) = self.successor.try_borrow()
+            && let Some(successor) = successor.as_ref()
+        {
+            visit.call(successor)?;
+        }
         Ok(())
     }
 
@@ -454,6 +557,7 @@ impl TCPTransport {
             .compare_exchange(false, true, atomic::Ordering::Relaxed, atomic::Ordering::Relaxed)
             .is_err()
         {
+            self.forward_successor(py, "close");
             return;
         }
 
@@ -608,6 +712,7 @@ impl TCPTransport {
     }
 
     fn abort(&self, py: Python) {
+        self.forward_successor(py, "abort");
         if let Some(reg) = self.io_reg() {
             if self.state.borrow().write_buf_dsize > 0 {
                 reg.sched.disarm_w();

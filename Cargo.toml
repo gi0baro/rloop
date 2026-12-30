@@ -35,6 +35,7 @@ mio = { version = "=1.2", features = ["net", "os-ext", "os-poll"] }
 papaya = "=0.2"
 pyo3 = { version = "=0.30", features = ["anyhow", "extension-module", "generate-import-lib"] }
 socket2 = { version = "=0.6", features = ["all"] }
+rustls = { version = "=0.23.35", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.159"

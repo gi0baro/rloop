@@ -23,12 +23,21 @@ loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 ```
 
+## TLS
+
+RLoop supports native TLS over its existing TCP APIs using rustls with the ring provider. Create and configure contexts with `rloop.create_ssl_context(protocol)` and pass the resulting stdlib `ssl.SSLContext` to the TLS arguments.
+
+Uncaptured contexts and configurations that rloop cannot represent fail explicitly before socket ownership is transferred. Certificate verification follows the context's `verify_mode` and `check_hostname` settings; disabling hostname checking still verifies the certificate chain, while `CERT_NONE` also disables chain and identity verification but retains handshake-signature verification. Rustls/webpki trust-anchor expiry and policy decisions can differ from OpenSSL, and certificates webpki cannot parse or scoped IPv6 names are rejected.
+
+Default trust uses eagerly captured CA files. Hashed CA directories and explicit `capath` are not supported; if no default CA file is available, set `SSL_CERT_FILE` or call `load_verify_locations(cafile=...)` or `load_verify_locations(cadata=...)`. `peercert` and `cipher` currently return the supplied default.
+
+`ssl_object` is unsupported: `transport.get_extra_info('ssl_object')` returns `None`.
+
 ## Differences from stdlib
 
 At current time, when compared with the stdlib's event loop, RLoop doesn't support the following features:
 
 - Unix Domain Sockets
-- SSL
 - debugging
 
 RLoop also doesn't implement the following methods:

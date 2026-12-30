@@ -10,6 +10,8 @@ mod server;
 mod sock;
 mod tcp;
 mod time;
+mod tls;
+mod tls_config;
 mod udp;
 mod utils;
 
@@ -29,6 +31,8 @@ fn _rloop(_py: Python, module: &Bound<PyModule>) -> PyResult<()> {
     event_loop::init_pymodule(module)?;
     handles::init_pymodule(module)?;
     server::init_pymodule(module)?;
+    tls_config::init_pymodule(module)?;
+    tls::init_pymodule(module)?;
 
     Ok(())
 }

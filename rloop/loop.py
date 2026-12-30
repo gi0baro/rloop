@@ -1,8 +1,10 @@
 import asyncio as __asyncio
 import errno
+import math
 import os
 import signal
 import socket
+import ssl as _stdlib_ssl
 import subprocess
 import sys
 import threading
@@ -11,6 +13,7 @@ from asyncio.coroutines import iscoroutine as _iscoroutine, iscoroutinefunction 
 from asyncio.events import _get_running_loop, _set_running_loop
 from asyncio.futures import Future as _Future, isfuture as _isfuture, wrap_future as _wrap_future
 from asyncio.staggered import staggered_race as _staggered_race
+from asyncio.streams import StreamReaderProtocol as _StreamReaderProtocol
 from asyncio.tasks import Task as _Task, ensure_future as _ensure_future, gather as _gather
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context as _copy_context
@@ -19,6 +22,7 @@ from typing import Union
 
 from ._compat import _PY_311, _PYV
 from ._rloop import CBHandle, EventLoop as __BaseLoop, TimerHandle
+from ._ssl import _snapshot, create_ssl_context
 from .exc import _exception_handler
 from .futures import _NativeSockReaderFuture, _NativeSockWriterFuture, _SyncSockReaderFuture, _SyncSockWriterFuture
 from .server import Server
@@ -30,6 +34,84 @@ from .subprocess import (
     _ThreadedChildWatcher,
 )
 from .utils import _can_use_pidfd, _HAS_IPv6, _interleave_addrinfos, _ipaddr_info, _noop, _set_reuseport
+
+
+_SSL_HANDSHAKE_TIMEOUT = 60.0
+_SSL_SHUTDOWN_TIMEOUT = 30.0
+_MAX_DURATION_SECONDS = 2**64 - 1
+
+
+def _tls_timeout(value, default, name):
+    if value is None:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f'{name} must be a positive finite number')
+    if value > _MAX_DURATION_SECONDS:
+        raise ValueError(f'{name} is too large')
+    return value
+
+
+def _prepare_ssl_context(ssl):
+    if ssl is True:
+        context = create_ssl_context(_stdlib_ssl.PROTOCOL_TLS_CLIENT)
+        context.load_default_certs()
+        return context
+    if ssl and not isinstance(ssl, _stdlib_ssl.SSLContext):
+        raise TypeError('ssl argument must be an SSLContext, True, or None')
+    return ssl
+
+
+def _tls_preflight(ssl, sock, server_hostname, handshake_timeout, shutdown_timeout):
+    if not ssl:
+        return None, server_hostname, handshake_timeout, shutdown_timeout
+    if sock is not None and isinstance(sock, _stdlib_ssl.SSLSocket):
+        raise ValueError('a wrapped SSLSocket cannot be used with ssl')
+    if server_hostname is not None:
+        if not server_hostname:
+            if ssl.check_hostname:
+                raise ValueError('check_hostname requires server_hostname')
+            server_hostname = None
+        else:
+            server_hostname = server_hostname.encode('idna').decode('ascii')
+    elif ssl.check_hostname:
+        raise ValueError('check_hostname requires server_hostname')
+    handshake_timeout = _tls_timeout(handshake_timeout, _SSL_HANDSHAKE_TIMEOUT, 'ssl_handshake_timeout')
+    shutdown_timeout = _tls_timeout(shutdown_timeout, _SSL_SHUTDOWN_TIMEOUT, 'ssl_shutdown_timeout')
+    return _snapshot(ssl, server_side=False), server_hostname, handshake_timeout, shutdown_timeout
+
+
+def _prepare_server_ssl(ssl, sock, handshake_timeout, shutdown_timeout):
+    if isinstance(ssl, bool) or (ssl is not None and not isinstance(ssl, _stdlib_ssl.SSLContext)):
+        raise TypeError('ssl argument must be an SSLContext or None')
+    if ssl is None:
+        if handshake_timeout is not None:
+            raise ValueError('ssl_handshake_timeout is only meaningful with ssl')
+        if shutdown_timeout is not None:
+            raise ValueError('ssl_shutdown_timeout is only meaningful with ssl')
+        return None, handshake_timeout, shutdown_timeout
+    if sock is not None and isinstance(sock, _stdlib_ssl.SSLSocket):
+        raise ValueError('a wrapped SSLSocket cannot be used with ssl')
+    handshake_timeout = _tls_timeout(handshake_timeout, _SSL_HANDSHAKE_TIMEOUT, 'ssl_handshake_timeout')
+    shutdown_timeout = _tls_timeout(shutdown_timeout, _SSL_SHUTDOWN_TIMEOUT, 'ssl_shutdown_timeout')
+    return _snapshot(ssl, server_side=True), handshake_timeout, shutdown_timeout
+
+
+def _prepare_start_tls(sslcontext, server_side, server_hostname, handshake_timeout, shutdown_timeout):
+    if not isinstance(server_side, bool):
+        raise TypeError('server_side must be a boolean')
+    if not isinstance(sslcontext, _stdlib_ssl.SSLContext):
+        raise TypeError('sslcontext must be an SSLContext')
+    if server_side:
+        if server_hostname is not None:
+            raise ValueError('server_hostname is not allowed with server_side=True')
+        config, handshake_timeout, shutdown_timeout = _prepare_server_ssl(
+            sslcontext, None, handshake_timeout, shutdown_timeout
+        )
+        return config, None, handshake_timeout, shutdown_timeout
+    config, server_hostname, handshake_timeout, shutdown_timeout = _tls_preflight(
+        sslcontext, None, server_hostname, handshake_timeout, shutdown_timeout
+    )
+    return config, server_hostname, handshake_timeout, shutdown_timeout
 
 
 class RLoop(__BaseLoop, __asyncio.AbstractEventLoop):
@@ -319,9 +401,9 @@ class RLoop(__BaseLoop, __asyncio.AbstractEventLoop):
         interleave=None,
         all_errors=False,
     ):
-        # TODO
-        if ssl:
-            raise NotImplementedError
+        sock_owned = sock is None
+        ssl_default = ssl is True
+        ssl = _prepare_ssl_context(ssl)
 
         if server_hostname is not None and not ssl:
             raise ValueError('server_hostname is only meaningful with ssl')
@@ -331,15 +413,18 @@ class RLoop(__BaseLoop, __asyncio.AbstractEventLoop):
                 raise ValueError('You must set server_hostname when using ssl without a host')
             server_hostname = host
 
+        if ssl_default and not server_hostname:
+            ssl.check_hostname = False
+
         if ssl_handshake_timeout is not None and not ssl:
             raise ValueError('ssl_handshake_timeout is only meaningful with ssl')
 
         if ssl_shutdown_timeout is not None and not ssl:
             raise ValueError('ssl_shutdown_timeout is only meaningful with ssl')
 
-        # TODO
-        # if sock is not None:
-        #     _check_ssl_socket(sock)
+        tls_config, server_hostname, ssl_handshake_timeout, ssl_shutdown_timeout = _tls_preflight(
+            ssl, sock, server_hostname, ssl_handshake_timeout, ssl_shutdown_timeout
+        )
 
         if happy_eyeballs_delay is not None and interleave is None:
             # If using happy eyeballs, default to interleave addresses by family
@@ -420,21 +505,64 @@ class RLoop(__BaseLoop, __asyncio.AbstractEventLoop):
                 # compatibility.
                 raise ValueError(f'A Stream Socket was expected, got {sock!r}')
 
+        if ssl:
+            return await self._create_tls_connection(
+                sock,
+                protocol_factory,
+                ssl,
+                tls_config,
+                server_hostname,
+                ssl_handshake_timeout,
+                ssl_shutdown_timeout,
+                sock_owned=sock_owned,
+            )
+
         sock.setblocking(False)
         rsock = (sock.fileno(), sock.family)
         sock.detach()
-
-        # TODO: ssl
         transport, protocol = self._tcp_conn(rsock, protocol_factory)
-        # transport, protocol = await self._create_connection_transport(
-        #     sock,
-        #     protocol_factory,
-        #     ssl,
-        #     server_hostname,
-        #     ssl_handshake_timeout=ssl_handshake_timeout,
-        #     ssl_shutdown_timeout=ssl_shutdown_timeout,
-        # )
+        return transport, protocol
 
+    async def _create_tls_connection(
+        self,
+        sock,
+        protocol_factory,
+        ssl,
+        tls_config,
+        server_hostname,
+        handshake_timeout,
+        shutdown_timeout,
+        *,
+        sock_owned=True,
+    ):
+        waiter = None
+        try:
+            protocol = protocol_factory()
+            waiter = self.create_future()
+            transport = self._tls_conn(
+                sock,
+                protocol,
+                tls_config,
+                ssl,
+                server_hostname,
+                waiter,
+                handshake_timeout,
+                shutdown_timeout,
+            )
+        except BaseException:
+            if waiter is not None:
+                if not waiter.done():
+                    waiter.cancel()
+                elif not waiter.cancelled():
+                    waiter.exception()
+            if sock_owned:
+                sock.close()
+            raise
+        try:
+            await waiter
+        except BaseException:
+            transport.close()
+            raise
         return transport, protocol
 
     async def _connect_sock(self, exceptions, addr_info, local_addr_infos=None):
@@ -494,22 +622,10 @@ class RLoop(__BaseLoop, __asyncio.AbstractEventLoop):
         ssl_shutdown_timeout=None,
         start_serving=True,
     ):
-        # TODO
-        if ssl:
-            raise NotImplementedError
-
-        if isinstance(ssl, bool):
-            raise TypeError('ssl argument must be an SSLContext or None')
-
-        if ssl_handshake_timeout is not None and ssl is None:
-            raise ValueError('ssl_handshake_timeout is only meaningful with ssl')
-
-        if ssl_shutdown_timeout is not None and ssl is None:
-            raise ValueError('ssl_shutdown_timeout is only meaningful with ssl')
-
-        # TODO
-        # if sock is not None:
-        #     _check_ssl_socket(sock)
+        tls_config, ssl_handshake_timeout, ssl_shutdown_timeout = _prepare_server_ssl(
+            ssl, sock, ssl_handshake_timeout, ssl_shutdown_timeout
+        )
+        sockets_owned = sock is None
 
         if host is not None or port is not None:
             if sock is not None:
@@ -577,21 +693,65 @@ class RLoop(__BaseLoop, __asyncio.AbstractEventLoop):
                 raise ValueError(f'A Stream Socket was expected, got {sock!r}')
             sockets = [sock]
 
-        rsocks = []
-        for sock in sockets:
-            sock.setblocking(False)
-            rsocks.append((sock.fileno(), sock.family, sock.type, sock.proto))
-            sock.detach()
+        if ssl is None:
+            rsocks = []
+            for sock in sockets:
+                sock.setblocking(False)
+                rsocks.append((sock.fileno(), sock.family, sock.type, sock.proto))
+                sock.detach()
+            server = Server(self._tcp_server(rsocks, protocol_factory, backlog))
+            if start_serving:
+                await server.start_serving()
+        else:
+            server = await self._create_tls_server(
+                sockets,
+                protocol_factory,
+                backlog,
+                tls_config,
+                ssl,
+                ssl_handshake_timeout,
+                ssl_shutdown_timeout,
+                start_serving,
+                sockets_owned,
+            )
 
-        # TODO: ssl
-        # server = self._tcp_server(rsocks, protocol_factory, backlog,
-        #                 ssl, ssl_handshake_timeout,
-        #                 ssl_shutdown_timeout)
-        server = Server(self._tcp_server(rsocks, protocol_factory, backlog))
+        return server
 
+    async def _create_tls_server(
+        self,
+        sockets,
+        protocol_factory,
+        backlog,
+        tls_config,
+        ssl,
+        handshake_timeout,
+        shutdown_timeout,
+        start_serving,
+        sockets_owned,
+    ):
+        try:
+            server = Server(
+                self._tls_server(
+                    sockets,
+                    protocol_factory,
+                    backlog,
+                    tls_config,
+                    ssl,
+                    handshake_timeout,
+                    shutdown_timeout,
+                )
+            )
+        except:
+            if sockets_owned:
+                for sock in sockets:
+                    sock.close()
+            raise
         if start_serving:
-            await server.start_serving()
-
+            try:
+                await server.start_serving()
+            except:
+                server.close()
+                raise
         return server
 
     async def _create_server_getaddrinfo(self, host, port, family, flags):
@@ -615,7 +775,59 @@ class RLoop(__BaseLoop, __asyncio.AbstractEventLoop):
         ssl_handshake_timeout=None,
         ssl_shutdown_timeout=None,
     ):
-        raise NotImplementedError
+        tls_config, server_hostname, ssl_handshake_timeout, ssl_shutdown_timeout = _prepare_start_tls(
+            sslcontext,
+            server_side,
+            server_hostname,
+            ssl_handshake_timeout,
+            ssl_shutdown_timeout,
+        )
+        if transport.get_extra_info('sslcontext') is not None:
+            raise TypeError('start_tls requires a plain TCP transport')
+        was_reading = transport.is_reading()
+        transport.pause_reading()
+        waiter = self.create_future()
+        reader = protocol._stream_reader if isinstance(protocol, _StreamReaderProtocol) else None
+        initial_input = bytes(reader._buffer) if server_side and reader is not None and reader._buffer else None
+        try:
+            new_transport = self._tls_upgrade(
+                transport,
+                protocol,
+                tls_config,
+                sslcontext,
+                server_hostname,
+                waiter,
+                ssl_handshake_timeout,
+                ssl_shutdown_timeout,
+                initial_input,
+            )
+        except BaseException:
+            if not waiter.done():
+                waiter.cancel()
+            elif not waiter.cancelled():
+                waiter.exception()
+            if was_reading:
+                transport.resume_reading()
+            raise
+        try:
+            if isinstance(protocol, _StreamReaderProtocol):
+                protocol._transport = new_transport
+                protocol._over_ssl = True
+                if reader is not None:
+                    reader._transport = new_transport
+                    if initial_input is not None:
+                        reader._buffer.clear()
+                    if reader._paused:
+                        new_transport.pause_reading()
+            await waiter
+        except BaseException:
+            if not waiter.done():
+                waiter.cancel()
+            elif not waiter.cancelled():
+                waiter.exception()
+            new_transport.close()
+            raise
+        return new_transport
 
     async def create_unix_connection(
         self,
